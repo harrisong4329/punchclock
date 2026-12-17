@@ -33,3 +33,7 @@ Click **Settings** in the footer, click the Week/Today line, or right-click Spro
 ## Data
 
 Everything is saved next to the script in `punchclock_data.json`. Exports go to the `exports` folder. Neither belongs in this repo.
+
+## License
+
+MIT. See `LICENSE`.

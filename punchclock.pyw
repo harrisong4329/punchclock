@@ -1653,7 +1653,7 @@ def run_ui():
                                 "t0": time.monotonic(), "life": life, "c": c, "txt": txt, "s": size})
 
     def update_scene():
-        """Work out what Sprocket is doing from what Harrison is doing."""
+        """Work out what Sprocket is doing from what the user is doing."""
         if not eng.s:
             sc = "sleep"
         elif state["paused"]:
