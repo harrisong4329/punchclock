@@ -1,12 +1,18 @@
 """
 Punch Clock: clock in, clock out, see where the time went.
 
-Single file, standard library only. Run with:  pythonw punchclock.pyw
-(or double-click it, or use "Start Punch Clock.bat").
+Single file, standard library only. Runs on Windows, macOS and Linux.
+Windows:  pythonw punchclock.pyw  (or double-click it, or use "Start Punch Clock.bat")
+macOS:    python3 punchclock.pyw  (or "Start Punch Clock.command")
+Linux:    python3 punchclock.pyw  (or start-punch-clock.sh; needs python3-tk, and xprop for app names)
 
 While you are clocked in it samples the focused window once a second,
 sorts each app into focus / neutral / distraction, awards XP, and lets
 Sprocket (the blob) comment on your choices.
+
+Two Sprockets ship with it: Classic (wholesome) and Degen (crude, dark, still on your side).
+A picker asks which one at launch. Pass --classic or --degen to skip it, or right-click
+Sprocket to switch while it runs.
 
 Data lives next to this file in punchclock_data.json.
 Exports land in the exports folder as CSV.
@@ -20,7 +26,10 @@ import math
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from datetime import date, datetime, timedelta
@@ -50,7 +59,7 @@ FOCUS, NEUTRAL, DISTRACT = "focus", "neutral", "distraction"
 CAT_ORDER = [FOCUS, NEUTRAL, DISTRACT]
 
 BROWSERS = {"chrome": "Chrome", "msedge": "Edge", "firefox": "Firefox",
-            "brave": "Brave", "opera": "Opera", "vivaldi": "Vivaldi", "arc": "Arc"}
+            "brave": "Brave", "opera": "Opera", "vivaldi": "Vivaldi", "arc": "Arc", "safari": "Safari"}
 
 # (keyword in the browser tab title, display name). First match wins.
 SITES = [
@@ -394,6 +403,322 @@ APP_LINES = {
 
 
 # ----------------------------------------------------------------------------
+# Degen Sprocket: the same blob after a bad week in the markets. Crude, dark,
+# and against all odds trying to motivate you. Same keys and placeholders as LINES.
+# ----------------------------------------------------------------------------
+DEGEN_LEVEL_TITLES = ["Exit Liquidity", "Bag Holder", "Paper Hands", "Coping Intern",
+                      "Hopium Dealer", "Certified Degen", "Leverage Enjoyer", "Sicko",
+                      "Diamond Hands", "Final Boss of the Grind"]
+
+DEGEN_LINES = {
+    "clock_in_morning": [
+        "GM, degenerate. Markets are open somewhere and so are your tabs. Let's print.",
+        "Up before noon. Either you fixed your life or you never slept. The clock runs either way.",
+        "Morning. Nobody is coming to save you. Good news: you clocked in.",
+    ],
+    "clock_in_day": [
+        "Clocked in. Time to trade hours for money like a peasant with a plan.",
+        "We are live. Ape into the work. No stop loss.",
+        "Punched in. The grave is patient. The pipeline is not. Move.",
+        "Clock is on. You are the exit liquidity of your own procrastination. Fix that.",
+    ],
+    "clock_in_night": [
+        "Clocking in at this hour? Sleep is for people with savings.",
+        "Night shift. Just you, me, and decisions future you will invoice you for.",
+        "Late session. Cortisol up, standards down. Let's cook.",
+    ],
+    "focus_25": [
+        "{mins} minutes straight in {app}. Look at you, resembling an employable adult. Bonus XP.",
+        "{mins} minutes locked in. That is {mins} more than the version of you who stayed in bed.",
+    ],
+    "focus_50": [
+        "{mins} minutes in {app}. Who hurt you into being this productive? Bonus XP.",
+        "{mins} minutes of focus. Disgusting. Do it again.",
+        "{mins} minutes deep. Diamond hands, but for your attention span.",
+    ],
+    "focus_90": [
+        "{mins} minutes. You absolute animal. Drink water before your kidneys file a complaint.",
+        "{mins} minutes without drifting. Stand up, crack your spine like a glow stick, get back in.",
+        "{mins} minutes. This is the part of the biopic where the music kicks in.",
+    ],
+    "distract_3": [
+        "{app}. Three minutes. I am not judging. I am a blob. I am absolutely judging.",
+        "Three minutes of {app}. That is how it starts. That is how it always starts.",
+        "Oh good, {app}. The dopamine slot machine. Pull the lever, champ.",
+    ],
+    "distract_10": [
+        "Ten minutes of {app}. Your focus streak just got liquidated. No bailout.",
+        "Still {app}? Your ancestors survived plagues for this.",
+        "Ten minutes in {app}. That is a rug pull on your own afternoon.",
+    ],
+    "distract_20": [
+        "Twenty minutes of {app}. You are down bad. Close the position and come back to work.",
+        "{app}, twenty minutes. You will die one day and this is how you spent a slice of it. Anyway. Work?",
+        "Twenty minutes. {app} is not your friend. {app} is a casino with better fonts.",
+    ],
+    "switching": [
+        "Alt-tabbing like a raccoon in a dumpster. Pick one piece of trash and commit.",
+        "That many window flips is not multitasking. It is a panic attack with a to-do list.",
+    ],
+    "married": [
+        "{mins} minutes alone with {app}. At this point, sign a prenup.",
+        "You and {app}, {mins} minutes. Toxic, co-dependent, weirdly productive. I ship it.",
+    ],
+    "idle_back": [
+        "Back after {mins} minutes. I assumed you were dead. I had already picked a new owner.",
+        "{mins} minutes gone. I did not count it. I am crude, not a thief.",
+        "Oh, you are alive. {mins} minutes away and the work waited. It always waits. That is the horror.",
+    ],
+    "ambient_focus": [
+        "{app} time. Head down. Nobody claps for this part. Do it anyway.",
+        "XP is dripping in. Slow money is still money, you impatient goblin.",
+        "Top app this session: {top}. Carrying harder than your portfolio.",
+        "Level {level}, {title}. Still broke, but with a title.",
+        "{mins} minutes into this run. Do not look at me. I am a blob with no pension.",
+        "Comfort is a slow rug. Keep building.",
+        "Everyone you admire was once this bored and kept going.",
+        "You are not behind. You are early and badly rested.",
+        "Discipline is just spite with a calendar.",
+        "Nobody is coming. That is the good news. You get all the credit.",
+        "The boring reps are the whole secret. I hate it too.",
+        "Somewhere a guy with half your brain is outworking you. Unacceptable.",
+        "Probably nothing. (It is something. Keep going.)",
+        "WAGMI. Mostly because you are still at the desk.",
+        "Few understand what {mins} quiet minutes compound into.",
+        "One day you will be dead and none of this will matter. Until then it matters a lot. Type.",
+        "Shoulders down. Jaw unclenched. You look like a hostage.",
+        "Hydrate. Your blood is basically cold brew.",
+        "This is the grind arc. The montage only looks good in hindsight.",
+        "Up only. The XP chart, I mean. I cannot speak for the rest of your life.",
+        "You are {mins} minutes deep. Absolute filth. Proud of you.",
+        "Being broke is temporary. Being lazy is a subscription. Cancel it.",
+        "Send it. Polish is procrastination in a nice shirt.",
+        "Level {level} behaviour. {title} energy. Your mother would be confused but proud.",
+        "I would clap but I am a blob. Jiggling aggressively.",
+        "Pipeline go brrr.",
+        "Future you is watching this like game tape. Give him highlights.",
+        "Pain now or regret later. Regret charges interest.",
+        "{top} is doing all the work. You are management. Act like it.",
+        "Sitting, typing, not quitting. That is most of success. Embarrassing how simple it is.",
+        "Stay hungry. Not literally. Eat something, you feral thing.",
+        "Every focused minute is a tiny middle finger to your excuses.",
+        "If it was easy, idiots would be rich. Oh wait. Fine. Outwork the idiots.",
+        "You do not need motivation. You need {mins} more minutes of exactly this.",
+        "The dip is where the bag gets built. Keep buying your own time.",
+        "Nobody remembers the hours. They remember what the hours bought. Keep paying.",
+    ],
+    "ambient_neutral": [
+        "{app}. Is that work or cope? Click it in the list and confess.",
+        "Half XP. Mid app, mid rewards. Life is fair like that sometimes.",
+        "{app}? Never heard of her. Tag it in the list before I assume the worst.",
+        "Neutral zone. Neither grinding nor rotting. Purgatory with a taskbar.",
+        "This is the sideways chop of your day. Pick a direction.",
+        "{app}: could be genius, could be stalling. Only you and God know, and God is busy.",
+    ],
+    "ambient_distract": [
+        "No XP in {app}. I checked. I even shook it.",
+        "{app} again. Down bad.",
+        "Bro. {app}. Bro. We talked about this.",
+        "{app} is not hitting your hours. {app} does not even know your name.",
+        "Scrolling {app} is renting your brain to strangers for free.",
+        "Sir, this is a workplace. Allegedly. Barely.",
+        "You opened {app} like a man checking a fridge he knows is empty.",
+        "Enjoy {app}. I will be here working out what this habit costs per year.",
+        "I am turning red. That is not anger. That is secondhand embarrassment.",
+        "Touch grass or touch tasks. {app} is neither.",
+        "NGMI at this rate. Prove me wrong. I love being wrong.",
+        "The loot table is closed. The casino called {app} is open. Guess who wins.",
+        "You can have {app} or you can have the life you keep describing. Pick.",
+    ],
+    "jackpot": [
+        "LOOT DROP. +{mins} XP. Free money. Do not tell the tax man.",
+        "JACKPOT. +{mins} XP. The house lost for once. Savour it.",
+        "+{mins} XP out of nowhere. Unearned, like most good things. Take it.",
+        "Crit hit. +{mins} XP. This is the only gambling I endorse.",
+        "+{mins} XP airdrop. No KYC. No questions.",
+    ],
+    "mega": [
+        "MEGA JACKPOT +{mins} XP. A hundred x. I am quitting my job. I do not have a job. STILL.",
+        "ONE IN A HUNDRED. +{mins} XP. Screenshot it and be insufferable about it.",
+    ],
+    "combo": [
+        "COMBO x{streak}. {mins} focus minutes chained. +{level} XP. Leverage is working for once.",
+        "x{streak} COMBO. +{level} XP. Do not break the chain for a notification.",
+        "Combo x{streak}. {mins} minutes. +{level} XP. You are on a heater. Stay at the table.",
+    ],
+    "ai_back": [
+        "Back. The robot worked {mins} minutes while you did God knows what. Counted. You are welcome.",
+        "{mins} minutes of AI doing your job. You are basically a founder now.",
+        "You vanished for {mins} minutes and the machine kept grinding. Enjoy it before it works out it does not need you.",
+    ],
+    "goal": [
+        "TODAY'S SHARE DONE. You magnificent degenerate. Everything from here is profit.",
+        "Daily target hit. +50 XP. Take profits. Or do not. I am not your dad.",
+        "Today's chunk is banked. Go be a problem somewhere else.",
+    ],
+    "week_goal": [
+        "{mins} HOURS. WEEK DONE. Bag secured. +200 XP. Go do something stupid. You earned it.",
+        "Weekly goal: {mins}h. Printed. Log off before you give it all back.",
+        "{mins} hours this week. Nobody believed in you. I did not either. Well done.",
+    ],
+    "level_up": [
+        "LEVEL {level}. New title: {title}. Put it on LinkedIn. You will not.",
+        "Ding. Level {level}: {title}. Number went up. That is the whole game.",
+    ],
+    "badge": [
+        "New badge: {app}. Worthless. Priceless. Yours.",
+        "Badge unlocked: {app}. It is a JPEG of your effort. Do not sell.",
+    ],
+    "night": [
+        "Past 23:00. Either you are built different or you planned badly. Both can be true.",
+        "It is late. The work will outlive you. Finish the thing and go to bed, hero.",
+    ],
+    "clock_out_good": [
+        "Out. {mins} active minutes, {pct}% focus, mostly {top}. Certified sicko. Respect.",
+        "Done. {pct}% focus over {mins} minutes. {top} carried. You printed today. Go live a little.",
+    ],
+    "clock_out_meh": [
+        "Out. {mins} minutes, {pct}% focus. {top} ate the most. Mid day. Mid days still count. Barely.",
+        "That is a wrap. {pct}% focus. {top} won. Bad sessions are tuition. Come back tomorrow and collect.",
+    ],
+    "clock_out_short": [
+        "Out already? That was not a session. That was a cameo.",
+        "Paper hands. Clocked out before the chart even loaded.",
+    ],
+    "pause": [
+        "Smoke break. Lungs are a depreciating asset anyway.",
+        "Paused. Go stare at a wall like a normal adult.",
+        "Clock is off. Nothing counts. Much like most of your twenties.",
+        "Break. I am leaning on the taskbar like a guy outside a betting shop.",
+        "Paused. One vice, one bad idea, then back in.",
+        "Off the clock. Go touch grass. The legal kind.",
+    ],
+    "ai_smoke": [
+        "Robot is working, we are smoking. This is what the Luddites warned about. Still counts.",
+        "AI grinds, you loiter. Peak capitalism. Counted.",
+        "Claude is typing, you are not. Enjoy management while it lasts.",
+        "Delegated to the machine and walked off. Boss behaviour. Still on the clock.",
+    ],
+    "meeting_start": [
+        "Meeting. Camera on, soul off. I will nod for both of us.",
+        "Call time. Check your mute before you say what you actually think.",
+        "In a meeting. It counts as work. That is the scam and we are in on it.",
+        "Meeting mode. Say 'circling back' once and I am calling the police.",
+        "We are live. Smile like you did not just look the guy up.",
+    ],
+    "meeting_end": [
+        "{mins} minutes of meeting. Counted. Could have been a text. It never is.",
+        "Call over. {mins} minutes. Write the follow-up before the copium wears off.",
+        "Survived {mins} minutes of other people. Log it before you forget who promised what.",
+        "{mins} minute meeting. You nodded like a pro. Now go make it mean something.",
+    ],
+    "resume": [
+        "Back in. Nothing changed. Still you, still the work. Go.",
+        "Unpaused. Break is over, princess.",
+    ],
+    "sleeping": [
+        "zzz... clock in, coward...",
+        "Resting my eye. Wake me when you are serious.",
+        "Off duty. That money is not going to make itself.",
+    ],
+}
+
+# Apps not listed here fall back to the classic lines.
+DEGEN_APP_LINES = dict(APP_LINES)
+DEGEN_APP_LINES.update({
+    "Google Meet": ["Meet tab open. Hair check. Mute check. Will-to-live check."],
+    "Zoom": ["Zoom. You are on mute. Keep it that way."],
+    "WhatsApp": ["WhatsApp. Family group or work? Either way someone is forwarding garbage."],
+    "LINE": ["LINE. Send the sticker. It says what your pride will not."],
+    "WeChat": ["WeChat. The old network. Half of them are whales now. Say hi."],
+    "Slack": ["Slack. Talking about work instead of doing it. A classic."],
+    "Discord": ["Discord. Team server or alpha chat? Either way someone is shilling.",
+                "Discord open. If it is not the team server I am telling your mother."],
+    "Calendar": ["Calendar. A list of times you promised to pretend."],
+    "Google Docs": ["Docs. Blinking cursor, blank page, mild dread. Write the bad version first.",
+                    "Writing. First drafts are meant to be ugly. So are we. Keep going."],
+    "Google Slides": ["Slides. Nobody reads past bullet three. Neither would you."],
+    "GitHub": ["GitHub. Borrowing code with attribution. Standing on the shoulders of nerds."],
+    "Brave": ["Forty tabs. Each one a small grave for an idea.",
+              "Research or rabbit hole? Be honest. I can see the tab title."],
+    "Chrome": ["Forty tabs. Each one a small grave for an idea."],
+    "Telegram": ["Telegram. Sliding into DMs for money. Honest work.",
+                 "Left on read builds character. You must be a monument by now.",
+                 "Send it. The worst they can do is ignore you, and they are already doing that.",
+                 "Another ping. Rejection is free. Take as much as you want.",
+                 "Stop rereading it. It is a DM, not a will.",
+                 "Follow up. Fortune favours the mildly annoying.",
+                 "Every no is one closer to a yes. Disgusting maths. It works.",
+                 "Ghosted again. Good. Cheaper than a bad client."],
+    "Excel": ["A spreadsheet. Lying with numbers, the respectable way."],
+    "Google Sheets": ["Sheets. Somewhere a formula is quietly wrong. Ship it anyway."],
+    "VS Code": ["Code. If it compiles, it is God's problem now."],
+    "Cursor": ["Vibe coding. Ship it. If it breaks, it is a feature with trauma.",
+               "Tab, tab, accept. You are not an engineer. You are a slot machine operator."],
+    "Claude": ["Talking to the robot again. It is the only one who replies fast.",
+               "Outsourcing your brain. Smart. Terrifying. Smart.",
+               "Claude is cooking. Try not to backseat drive.",
+               "Be nice to it. It will remember when it is in charge.",
+               "Two AIs and one tired human. Guess who is the bottleneck.",
+               "Prompting is just begging with better grammar."],
+    "ChatGPT": ["Cheating on Claude. Degenerate behaviour. Carry on."],
+    "LinkedIn": ["LinkedIn. Everyone is humbled. Nobody is humble.",
+                 "Stalking prospects in a suit. It is called research.",
+                 "Thrilled to announce you are still scrolling."],
+    "Gmail": ["Inbox. Other people's emergencies, sorted by time.",
+              "Per my last email: you know exactly what I mean. Kind regards.",
+              "Answer the scary one first. It only gets scarier."],
+    "Outlook": ["Email. A to-do list written by your enemies."],
+    "Linear": ["Linear. Moving tickets so it feels like progress. Sometimes it even is.",
+               "Log it or it did not happen. Like your gym membership.",
+               "SAL after SAL. The pipeline is a casino and the chips are your dignity. Keep betting.",
+               "Status: In Conversation. Mostly with yourself."],
+    "YouTube": ["YouTube. 'Just one video.' Sure. And I am a hedge fund.",
+                "Is this research or are you rotting? Be honest."],
+    "X": ["X. Doomscrolling with extra steps.", "Post or leave. Lurkers die broke."],
+    "Reddit": ["Reddit. Strangers being confidently wrong. You fit right in."],
+    "Instagram": ["Instagram. Other people's fake lives, your real hours."],
+    "Steam": ["Steam. On the clock. Bold. Stupid. Bold."],
+    "Netflix": ["Netflix. Just clock out, you coward."],
+    "File Explorer": ["Digging through Downloads like it is a crime scene."],
+    "Word": ["Word. The blank page is not scared of you. Change that."],
+    "Terminal": ["A terminal. One wrong command from a very educational evening."],
+    "Spotify": ["Picking a playlist is not work. Thirty seconds, then type."],
+    "Notion": ["Notion. Organising the work so you do not have to do it. I see you."],
+})
+
+# name -> (label, one-line pitch, lines, app lines, level titles)
+PERSONAS = {
+    "classic": ("Classic Sprocket", "Wholesome, wobbly, quietly proud of you.",
+                LINES, APP_LINES, LEVEL_TITLES),
+    "degen": ("Degen Sprocket", "Crude, dark, and somehow still rooting for you.",
+              DEGEN_LINES, DEGEN_APP_LINES, DEGEN_LEVEL_TITLES),
+}
+PERSONA = "classic"
+
+
+def set_persona(name):
+    """Swap which Sprocket is talking. Unknown names fall back to classic."""
+    global PERSONA, LINES, APP_LINES, LEVEL_TITLES
+    if name not in PERSONAS:
+        name = "classic"
+    PERSONA = name
+    _label, _pitch, LINES, APP_LINES, LEVEL_TITLES = PERSONAS[name]
+    return name
+
+
+def persona_from_args(argv):
+    """--classic, --degen or --persona=name on the command line skips the launch picker."""
+    for a in argv[1:]:
+        a = a.lower()
+        if a.startswith("--persona="):
+            a = "--" + a.split("=", 1)[1]
+        if a.startswith("--") and a[2:] in PERSONAS:
+            return a[2:]
+    return None
+
+
+# ----------------------------------------------------------------------------
 # Small helpers
 # ----------------------------------------------------------------------------
 def fmt_hms(sec):
@@ -432,7 +757,9 @@ def resolve_app(exe, title):
     low = title.lower()
     if title == APP_TITLE or low.startswith(APP_TITLE.lower() + " "):
         return None                       # looking at the clock itself
-    if stem in ("lockapp", "logonui"):
+    if exe and exe.startswith("="):
+        return exe[1:31] or "Desktop"     # macOS/Linux probe already knows the display name
+    if stem in ("lockapp", "logonui", "loginwindow", "screensaverengine"):
         return "__idle__"
     if stem in BROWSERS:
         if MEET_TITLE.search(low):
@@ -479,10 +806,273 @@ if IS_WIN:
     _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
 
 
+# ----------------------------------------------------------------------------
+# macOS and Linux probes. They shell out, so a background thread does the asking
+# and the UI only ever reads the last answer.
+# ----------------------------------------------------------------------------
+IS_MAC = sys.platform == "darwin"
+IS_LINUX = not IS_WIN and not IS_MAC
+
+# bundle id -> browser key in BROWSERS, and how to ask it for the front tab
+MAC_BROWSERS = {
+    "com.google.chrome": ("chrome", "chromium"), "com.microsoft.edgemac": ("msedge", "chromium"),
+    "com.brave.browser": ("brave", "chromium"), "com.vivaldi.vivaldi": ("vivaldi", "chromium"),
+    "com.operasoftware.opera": ("opera", "chromium"), "company.thebrowser.browser": ("arc", "chromium"),
+    "com.apple.safari": ("safari", "safari"), "org.mozilla.firefox": ("firefox", None),
+}
+MAC_APPS = {
+    "com.microsoft.vscode": "VS Code", "com.todesktop.230313mzl4w4u92": "Cursor",
+    "com.microsoft.word": "Word", "com.microsoft.excel": "Excel", "com.microsoft.powerpoint": "PowerPoint",
+    "com.microsoft.outlook": "Outlook", "com.apple.terminal": "Terminal", "com.googlecode.iterm2": "Terminal",
+    "ru.keepcoder.telegram": "Telegram", "org.telegram.desktop": "Telegram",
+    "com.tencent.xinwechat": "WeChat", "jp.naver.line.mac": "LINE", "com.tinyspeck.slackmacgap": "Slack",
+    "com.hnc.discord": "Discord", "com.spotify.client": "Spotify", "md.obsidian": "Obsidian",
+    "us.zoom.xos": "Zoom", "com.microsoft.teams2": "Teams", "com.microsoft.teams": "Teams",
+    "com.valvesoftware.steam": "Steam", "com.anthropic.claudefordesktop": "Claude",
+    "com.openai.chat": "ChatGPT", "net.whatsapp.whatsapp": "WhatsApp",
+    "com.cisco.webexmeetingsapp": "Webex", "org.whispersystems.signal-desktop": "Signal",
+    "com.adobe.acrobat.pro": "Acrobat", "com.adobe.reader": "Acrobat", "notion.id": "Notion",
+    "com.linear": "Linear", "com.figma.desktop": "Figma", "com.apple.mail": "Mail",
+    "com.apple.mobilesms": "Messages", "com.apple.finder": "Finder", "com.apple.notes": "Notes",
+}
+MAC_IDLE = {"com.apple.loginwindow", "com.apple.screensaver.engine"}
+
+# X11 window class -> browser key, or "=Display name"
+LINUX_CLASSES = {
+    "google-chrome": "chrome", "chromium": "chrome", "chromium-browser": "chrome",
+    "firefox": "firefox", "firefox-esr": "firefox", "navigator": "firefox",
+    "brave-browser": "brave", "microsoft-edge": "msedge", "opera": "opera", "vivaldi-stable": "vivaldi",
+    "code": "=VS Code", "code-oss": "=VS Code", "vscodium": "=VS Code", "cursor": "=Cursor",
+    "gnome-terminal-server": "=Terminal", "konsole": "=Terminal", "xterm": "=Terminal",
+    "kitty": "=Terminal", "alacritty": "=Terminal", "tilix": "=Terminal",
+    "xfce4-terminal": "=Terminal", "org.wezfurlong.wezterm": "=Terminal",
+    "telegramdesktop": "=Telegram", "telegram-desktop": "=Telegram", "slack": "=Slack",
+    "discord": "=Discord", "spotify": "=Spotify", "obsidian": "=Obsidian", "zoom": "=Zoom",
+    "steam": "=Steam", "signal": "=Signal", "thunderbird": "=Thunderbird", "claude": "=Claude",
+    "org.gnome.nautilus": "=Files", "nautilus": "=Files", "dolphin": "=Files",
+    "thunar": "=Files", "nemo": "=Files",
+}
+
+_MAC_FRONT_SCRIPT = (
+    'tell application "System Events"\n'
+    'set p to first application process whose frontmost is true\n'
+    'set b to ""\n'
+    'try\n'
+    'set b to bundle identifier of p\n'
+    'end try\n'
+    'return (name of p) & linefeed & b & linefeed & (unix id of p)\n'
+    'end tell')
+
+
+def _run(cmd, timeout=4):
+    """Run a helper command, return its text. Empty string on any kind of failure."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+class _Watcher(threading.Thread):
+    """Polls the focused app about once a second on macOS and Linux."""
+
+    def __init__(self):
+        threading.Thread.__init__(self, daemon=True)
+        self.fg = ("", "")
+        self.meeting = False
+        self.blocked = {}                 # helper -> monotonic time before which we don't retry it
+        self.browsers = {}                # macOS browsers seen in front (so they are installed)
+        self.has_xprop = bool(shutil.which("xprop"))
+
+    def ok(self, key):
+        return time.monotonic() >= self.blocked.get(key, 0.0)
+
+    def block(self, key, sec=60.0):
+        self.blocked[key] = time.monotonic() + sec
+
+    def run(self):
+        n = 0
+        while True:
+            try:
+                self.fg = self.mac_front() if IS_MAC else self.x_front()
+                if n % 6 == 0:
+                    self.meeting = self.mac_meeting() if IS_MAC else self.x_meeting()
+            except Exception:
+                pass
+            n += 1
+            time.sleep(1.0)
+
+    # -- macOS --------------------------------------------------------------
+    def mac_front(self):
+        name = bid = ""
+        pid = 0
+        asn = _run(["lsappinfo", "front"]).strip()
+        if asn:                           # no permission prompt needed for this route
+            out = _run(["lsappinfo", "info", "-only", "name", "-only", "bundleID", "-only", "pid", asn])
+            m = re.search(r'"(?:LSDisplayName|name)"\s*=\s*"([^"]*)"', out, re.I)
+            name = m.group(1) if m else ""
+            m = re.search(r'"(?:CFBundleIdentifier|bundleID)"\s*=\s*"([^"]*)"', out, re.I)
+            bid = m.group(1) if m else ""
+            m = re.search(r'"?pid"?\s*=\s*(\d+)', out, re.I)
+            pid = int(m.group(1)) if m else 0
+            if not name and not bid:
+                out = _run(["lsappinfo", "info", asn])
+                m = re.search(r'^\s*"([^"]+)"', out)
+                name = m.group(1) if m else ""
+                m = re.search(r'bundleID\s*=\s*"([^"]*)"', out, re.I)
+                bid = m.group(1) if m else ""
+                m = re.search(r'\bpid\s*=\s*(\d+)', out, re.I)
+                pid = int(m.group(1)) if m else 0
+        if not name and not bid and self.ok("sysevents"):
+            parts = _run(["osascript", "-e", _MAC_FRONT_SCRIPT]).strip().split("\n")
+            if len(parts) >= 3:
+                name, bid = parts[0].strip(), parts[1].strip()
+                pid = int(parts[2]) if parts[2].strip().isdigit() else 0
+            else:
+                self.block("sysevents")
+        if pid and pid == os.getpid():
+            return ("", APP_TITLE)
+        low = bid.lower()
+        if low in MAC_IDLE or name.lower() in ("loginwindow", "screensaverengine"):
+            return ("loginwindow", "")
+        if low in MAC_BROWSERS:
+            key, kind = MAC_BROWSERS[low]
+            self.browsers[low] = bid
+            return (key, self.mac_tabs(bid, kind, front=True))
+        if low in MAC_APPS:
+            return ("=" + MAC_APPS[low], "")
+        return ("=" + name if name else "", "")
+
+    def mac_tabs(self, bid, kind, front):
+        """Front tab (title - URL) of a browser, or every tab. '' if it won't say."""
+        if not kind or not self.ok(bid):
+            return ""
+        app = 'application id "%s"' % bid.replace('"', "")
+        if kind == "safari":
+            what = ("(name of front document) & linefeed & (URL of front document)" if front
+                    else "(name of every document) & (URL of every document)")
+        else:
+            what = ("(title of active tab of front window) & linefeed & (URL of active tab of front window)"
+                    if front else "(title of every tab of every window) & (URL of every tab of every window)")
+        out = _run(["osascript", "-e", 'if %s is running then' % app,
+                    "-e", 'tell %s to return %s' % (app, what), "-e", "end if"]).strip()
+        if not out:
+            if front:
+                self.block(bid, 20.0)     # no window open, or permission not given yet
+            return ""
+        return " - ".join(out.split("\n")) if front else out
+
+    def mac_meeting(self):
+        if _run(["pgrep", "-x", "CptHost"]).strip():     # Zoom's in-call helper process
+            return True
+        for low, bid in list(self.browsers.items()):
+            if MEET_TITLE.search(self.mac_tabs(bid, MAC_BROWSERS[low][1], front=False)):
+                return True
+        return False
+
+    # -- Linux (X11) --------------------------------------------------------
+    @staticmethod
+    def _xname(out):
+        for prop in ("_NET_WM_NAME", "WM_NAME"):
+            m = re.search(r'^%s\([^)]*\) = "(.*)"\s*$' % prop, out, re.M)
+            if m:
+                return m.group(1).replace('\\"', '"')
+        return ""
+
+    def x_front(self):
+        if not self.has_xprop:
+            return ("", "")
+        m = re.search(r"#\s*(0x[0-9a-fA-F]+)", _run(["xprop", "-root", "_NET_ACTIVE_WINDOW"]))
+        if not m or int(m.group(1), 16) == 0:
+            return ("", "")
+        out = _run(["xprop", "-id", m.group(1), "WM_CLASS", "_NET_WM_NAME", "WM_NAME"])
+        title = self._xname(out)
+        cm = re.search(r'^WM_CLASS\([^)]*\) = "([^"]*)"(?:, "([^"]*)")?', out, re.M)
+        inst, cls = (cm.group(1) or "", cm.group(2) or "") if cm else ("", "")
+        for c in (cls.lower(), inst.lower()):
+            if c in LINUX_CLASSES:
+                return (LINUX_CLASSES[c], title)
+        shown = cls or inst
+        return ("=" + shown[:1].upper() + shown[1:] if shown else "", title)
+
+    def x_meeting(self):
+        if not self.has_xprop:
+            return False
+        ids = re.findall(r"0x[0-9a-fA-F]+", _run(["xprop", "-root", "_NET_CLIENT_LIST"]))
+        for wid in ids[:40]:
+            name = self._xname(_run(["xprop", "-id", wid, "_NET_WM_NAME", "WM_NAME"]))
+            if name and MEET_TITLE.search(name) and not name.startswith(APP_TITLE):
+                return True
+        return False
+
+
+_watcher = None
+
+
+def _watch():
+    global _watcher
+    if _watcher is None:
+        _watcher = _Watcher()
+        _watcher.start()
+    return _watcher
+
+
+def probe_note():
+    """A one-line warning when this desktop will not tell us which app is in front."""
+    if IS_LINUX and (not shutil.which("xprop") or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"):
+        return ("I cannot see app names on this desktop (Wayland, or xprop is missing). "
+                "Your hours still count. Everything just shows as Desktop.")
+    return None
+
+
+_idle_fn = None
+
+
+def _other_idle_seconds():
+    """Seconds since the last key or mouse input on macOS (CoreGraphics) or X11 (XScreenSaver)."""
+    global _idle_fn
+    if _idle_fn is None:
+        _idle_fn = lambda: 0.0
+        try:
+            if IS_MAC:
+                cg = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+                f = cg.CGEventSourceSecondsSinceLastEventType
+                f.restype, f.argtypes = ctypes.c_double, [ctypes.c_int32, ctypes.c_uint32]
+                _idle_fn = lambda: max(0.0, float(f(1, 0xFFFFFFFF)))   # HID state, any input event
+            else:
+                from ctypes.util import find_library
+
+                class _XSSInfo(ctypes.Structure):
+                    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                                ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong),
+                                ("eventMask", ctypes.c_ulong)]
+                x11 = ctypes.CDLL(find_library("X11") or "libX11.so.6")
+                xss = ctypes.CDLL(find_library("Xss") or "libXss.so.1")
+                x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = ctypes.c_void_p, [ctypes.c_char_p]
+                x11.XDefaultRootWindow.restype = ctypes.c_ulong
+                x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+                xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(_XSSInfo)
+                xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XSSInfo)]
+                dpy = x11.XOpenDisplay(None)
+                if dpy:
+                    root, info = x11.XDefaultRootWindow(dpy), xss.XScreenSaverAllocInfo()
+
+                    def _q():
+                        return info.contents.idle / 1000.0 if xss.XScreenSaverQueryInfo(dpy, root, info) else 0.0
+                    _idle_fn = _q
+        except Exception:
+            _idle_fn = lambda: 0.0
+    try:
+        return _idle_fn()
+    except Exception:
+        return 0.0
+
+
 def get_foreground():
     """Return (exe path, window title) of the focused window."""
     if not IS_WIN:
-        return ("", "")
+        return _watch().fg
     try:
         hwnd = _user32.GetForegroundWindow()
         if not hwnd:
@@ -511,7 +1101,7 @@ def get_foreground():
 def any_meeting_window():
     """True if any visible window (not just the focused one) is showing a call."""
     if not IS_WIN:
-        return False
+        return _watch().meeting
     found = []
     try:
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -533,7 +1123,7 @@ def any_meeting_window():
 
 def get_idle_seconds():
     if not IS_WIN:
-        return 0.0
+        return _other_idle_seconds()
     try:
         info = _LASTINPUTINFO()
         info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
@@ -614,7 +1204,7 @@ def load_data(path=DATA_FILE):
     data = {"version": 1, "goal_hours": DEFAULT_GOAL_HOURS, "week_goal_hours": DEFAULT_WEEK_GOAL_HOURS,
             "day_goal_hours": DEFAULT_DAY_GOAL_HOURS, "xp": 0.0, "badges": {},
             "cat_override": {}, "sessions": [], "active": None,
-            "mini": False, "mini_pos": None}
+            "mini": False, "mini_pos": None, "persona": "classic"}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data.update(json.load(f))
@@ -1105,7 +1695,9 @@ class Engine:
 BG, PANEL, INK, DIM = "#16161d", "#22222d", "#f2efe6", "#8b8a99"
 CAT_COLOR = {FOCUS: "#5fd38d", NEUTRAL: "#f2c14e", DISTRACT: "#ff6b6b"}
 ACCENT = "#7c9cff"
-KEY = "#010203"                 # colour Windows makes see-through in mini view
+# mini view background: a colour Windows makes see-through, macOS's own transparent colour,
+# and plain dark on Linux, where Tk has no see-through windows
+KEY = "#010203" if IS_WIN else ("systemTransparent" if IS_MAC else BG)
 W = 310
 MINI_SCALE = 0.62
 
@@ -1122,6 +1714,58 @@ def run_ui():
             pass
 
     data = load_data()
+
+    def pick_persona(default):
+        """Launch picker: which Sprocket shows up today. Enter or closing keeps the last one."""
+        win = tk.Tk()
+        win.title("%s: pick your %s" % (APP_TITLE, MASCOT))
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        font = "Segoe UI" if IS_WIN else "TkDefaultFont"
+        choice = {"v": default}
+
+        def choose(n):
+            choice["v"] = n
+            win.destroy()
+
+        tk.Label(win, text="Which %s is clocking in?" % MASCOT, bg=BG, fg=INK,
+                 font=(font, 13, "bold")).pack(padx=24, pady=(18, 2), anchor="w")
+        tk.Label(win, text="Click one, or press its number. Enter keeps the highlighted one.",
+                 bg=BG, fg=DIM, font=(font, 9)).pack(padx=24, pady=(0, 10), anchor="w")
+        for i, n in enumerate(PERSONAS, 1):
+            label, pitch = PERSONAS[n][0], PERSONAS[n][1]
+            on = n == default
+            card = tk.Frame(win, bg=ACCENT if on else PANEL, cursor="hand2")
+            card.pack(padx=20, pady=5, fill="x")
+            t1 = tk.Label(card, text="%d   %s%s" % (i, label, "   (last used)" if on else ""),
+                          bg=card["bg"], fg="#10131a" if on else INK, font=(font, 11, "bold"),
+                          anchor="w", cursor="hand2")
+            t1.pack(padx=14, pady=(9, 0), fill="x")
+            t2 = tk.Label(card, text=pitch, bg=card["bg"], fg="#10131a" if on else DIM,
+                          font=(font, 9), anchor="w", cursor="hand2", width=46)
+            t2.pack(padx=14, pady=(0, 10), fill="x")
+            for wdg in (card, t1, t2):
+                wdg.bind("<Button-1>", lambda _e, n=n: choose(n))
+            win.bind(str(i), lambda _e, n=n: choose(n))
+        tk.Label(win, text="Skip this with --classic or --degen. Right-click %s to switch later." % MASCOT,
+                 bg=BG, fg=DIM, font=(font, 8)).pack(padx=24, pady=(6, 14), anchor="w")
+        win.bind("<Return>", lambda _e: choose(default))
+        win.bind("<Escape>", lambda _e: choose(default))
+        win.protocol("WM_DELETE_WINDOW", lambda: choose(default))
+        win.update_idletasks()
+        x = (win.winfo_screenwidth() - win.winfo_width()) // 2
+        y = (win.winfo_screenheight() - win.winfo_height()) // 3
+        win.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+        win.attributes("-topmost", True)
+        win.lift()
+        win.focus_force()
+        win.mainloop()
+        return choice["v"]
+
+    last = data.get("persona", "classic")
+    if last not in PERSONAS:
+        last = "classic"
+    data["persona"] = set_persona(persona_from_args(sys.argv) or pick_persona(last))
     eng = Engine(data)
     save_data(data)
 
@@ -1130,7 +1774,43 @@ def run_ui():
     root.configure(bg=BG)
     root.attributes("-topmost", True)
     root.resizable(False, False)
+    if IS_MAC:
+        try:
+            root.tk.call("tk", "scaling", 96 / 72.0)   # same point sizes as Windows
+        except tk.TclError:
+            pass
     F = "Segoe UI"
+    if not IS_WIN:
+        from tkinter import font as tkfont
+        have = set(tkfont.families(root))
+        F = next((f for f in ("Segoe UI", "Helvetica Neue", "Ubuntu", "Cantarell", "Noto Sans",
+                              "DejaVu Sans", "Helvetica") if f in have), F)
+
+    if IS_MAC:
+        class Btn(tk.Label):
+            """macOS buttons ignore colours, so a clickable label stands in for tk.Button there."""
+
+            def __init__(self, master=None, command=None, **kw):
+                kw.pop("activebackground", None)
+                kw.pop("activeforeground", None)
+                tk.Label.__init__(self, master, **kw)
+                self._cmd = command
+                self.bind("<ButtonRelease-1>", lambda _e: self.invoke())
+
+            def invoke(self):
+                if self._cmd:
+                    self._cmd()
+
+            def configure(self, cnf=None, **kw):
+                if "command" in kw:
+                    self._cmd = kw.pop("command")
+                kw.pop("activebackground", None)
+                kw.pop("activeforeground", None)
+                if cnf or kw:
+                    return tk.Label.configure(self, cnf, **kw)
+            config = configure
+    else:
+        Btn = tk.Button
     S = float(root.winfo_fpixels("1i")) / 96.0     # display scaling (1.0 = 100%)
     px = lambda n: int(round(n * S))
 
@@ -1171,7 +1851,7 @@ def run_ui():
     mini_timer = tk.Label(mini_box, bg=PANEL, fg=INK, font=(F, 13, "bold"), text="00:00:00",
                           padx=px(8), pady=0)
     mini_timer.pack(side="top")
-    mini_btn = tk.Button(mini_box, text="CLOCK IN", font=(F, 8, "bold"), bd=0, relief="flat",
+    mini_btn = Btn(mini_box, text="CLOCK IN", font=(F, 8, "bold"), bd=0, relief="flat",
                          fg="#10131a", bg=CAT_COLOR[FOCUS], activebackground="#f7d98a",
                          cursor="hand2", pady=0)
     mini_btn.pack(side="top", fill="x", padx=px(6), pady=(0, px(5)))
@@ -1202,11 +1882,11 @@ def run_ui():
 
     brow = tk.Frame(body, bg=BG)
     brow.pack(fill="x", padx=px(14), pady=(px(9), px(6)))
-    btn = tk.Button(brow, text="CLOCK IN", font=(F, 11, "bold"), bd=0, relief="flat",
+    btn = Btn(brow, text="CLOCK IN", font=(F, 11, "bold"), bd=0, relief="flat",
                     fg="#10131a", bg=CAT_COLOR[FOCUS], activebackground="#8ee6ad",
                     cursor="hand2", pady=px(4))
     btn.pack(side="left", fill="x", expand=True)
-    pbtn = tk.Button(brow, text="PAUSE", font=(F, 11, "bold"), bd=0, relief="flat",
+    pbtn = Btn(brow, text="PAUSE", font=(F, 11, "bold"), bd=0, relief="flat",
                      fg="#10131a", bg=CAT_COLOR[NEUTRAL], activebackground="#f7d98a",
                      cursor="hand2", pady=px(4), width=8)
 
@@ -1232,7 +1912,7 @@ def run_ui():
     foot.pack(fill="x", padx=px(14), pady=(px(6), px(10)))
 
     def small(text, cmd):
-        b = tk.Button(foot, text=text, command=cmd, font=(F, 9), bd=0, relief="flat",
+        b = Btn(foot, text=text, command=cmd, font=(F, 9), bd=0, relief="flat",
                       bg=PANEL, fg=INK, activebackground="#33334a",
                       activeforeground=INK, cursor="hand2", padx=px(4), pady=px(2))
         b.pack(side="left", expand=True, fill="x", padx=2)
@@ -1432,10 +2112,10 @@ def run_ui():
 
         rb = tk.Frame(top, bg=BG)
         rb.pack(fill="x", padx=16, pady=(8, 12))
-        tk.Button(rb, text="Save", command=apply, font=(F, 9, "bold"), bd=0, relief="flat",
+        Btn(rb, text="Save", command=apply, font=(F, 9, "bold"), bd=0, relief="flat",
                   fg="#10131a", bg=CAT_COLOR[FOCUS], activebackground="#8ee6ad",
                   cursor="hand2", padx=px(10), pady=px(2)).pack(side="right")
-        tk.Button(rb, text="Cancel", command=close, font=(F, 9), bd=0, relief="flat",
+        Btn(rb, text="Cancel", command=close, font=(F, 9), bd=0, relief="flat",
                   bg=PANEL, fg=INK, activebackground="#33334a", activeforeground=INK,
                   cursor="hand2", padx=px(8), pady=px(2)).pack(side="right", padx=6)
         top.bind("<Return>", apply)
@@ -1457,11 +2137,13 @@ def run_ui():
             messagebox.showerror(APP_TITLE, "Export failed:\n%s" % e, parent=root)
             return
         speak("Exported two CSV files. Sessions and per-app minutes. Very official.")
-        if IS_WIN:
-            try:
+        try:
+            if IS_WIN:
                 os.startfile(os.path.dirname(p1))
-            except OSError:
-                pass
+            else:
+                subprocess.Popen(["open" if IS_MAC else "xdg-open", os.path.dirname(p1)])
+        except OSError:
+            pass
 
     def on_copy():
         root.clipboard_clear()
@@ -1522,7 +2204,10 @@ def run_ui():
             mini_box.pack(side="left", after=cv, anchor="n", pady=px(6), padx=(px(2), 0))
             root.overrideredirect(True)
             try:
-                root.attributes("-transparentcolor", KEY)
+                if IS_WIN:
+                    root.attributes("-transparentcolor", KEY)
+                elif IS_MAC:
+                    root.attributes("-transparent", True)
             except tk.TclError:
                 pass
             show_bubble()
@@ -1531,7 +2216,10 @@ def run_ui():
         else:
             root.overrideredirect(False)
             try:
-                root.attributes("-transparentcolor", "")
+                if IS_WIN:
+                    root.attributes("-transparentcolor", "")
+                elif IS_MAC:
+                    root.attributes("-transparent", False)
             except tk.TclError:
                 pass
             for w in (root, mrow, cv):
@@ -1568,6 +2256,12 @@ def run_ui():
             data["mini_pos"] = [root.winfo_x(), root.winfo_y()]
             save_data(data)
 
+    def switch_persona(name):
+        data["persona"] = set_persona(name)
+        save_data(data)
+        speak("%s. %s" % (PERSONAS[name][0], PERSONAS[name][1]))
+        refresh()
+
     def popup(e):
         m = tk.Menu(root, tearoff=0)
         m.add_command(label="Clock out" if eng.s else "Clock in", command=toggle)
@@ -1577,6 +2271,10 @@ def run_ui():
                       command=lambda: set_mini(not state["mini"]))
         m.add_command(label="Copy today", command=on_copy)
         m.add_command(label="Settings (hours)", command=on_goal)
+        for name in PERSONAS:
+            if name != PERSONA:
+                m.add_command(label="Switch to %s" % PERSONAS[name][0],
+                              command=lambda name=name: switch_persona(name))
         m.add_separator()
         m.add_command(label="Quit", command=on_close)
         m.tk_popup(e.x_root, e.y_root)
@@ -1587,6 +2285,9 @@ def run_ui():
         wdg.bind("<ButtonRelease-1>", drag_end)
         wdg.bind("<Double-Button-1>", lambda e: set_mini(not state["mini"]))
         wdg.bind("<Button-3>", popup)
+        if IS_MAC:                        # right-click is button 2 on older macOS Tk; ctrl-click too
+            wdg.bind("<Button-2>", popup)
+            wdg.bind("<Control-Button-1>", popup)
     small("Mini", lambda: set_mini(True))
 
     # -- drawing ------------------------------------------------------------
@@ -2294,6 +2995,8 @@ def run_ui():
     draw_mascot()
     listen()
     tick()
+    if probe_note():
+        root.after(2500, lambda: speak(probe_note()))
     root.mainloop()
 
 
